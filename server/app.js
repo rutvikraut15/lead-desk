@@ -59,17 +59,44 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
 
   app.get('/api/leads', requireUser, (req, res) => {
     const scope = leadScope(req.user);
-    const leads = db
-      .prepare(`SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC`)
-      .all(...scope.params);
+    const clauses = [scope.where];
+    const params = [...scope.params];
 
-    const rows = leads.map((lead) => {
-      const owner = lead.owner_id ? db.prepare('SELECT name FROM users WHERE id = ?').get(lead.owner_id) : null;
-      const { count } = db.prepare('SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?').get(lead.id);
-      return { ...lead, owner_name: owner?.name ?? null, notes_count: count };
-    });
+    // Optional filtering by team (still bounded by server-side scope).
+    if (req.query.team && TEAMS.includes(req.query.team)) {
+      clauses.push('leads.team = ?');
+      params.push(req.query.team);
+    }
 
-    res.json(rows);
+    let sql = `
+      SELECT
+        leads.*,
+        users.name AS owner_name,
+        COALESCE(note_counts.count, 0) AS notes_count
+      FROM leads
+      LEFT JOIN users ON users.id = leads.owner_id
+      LEFT JOIN (
+        SELECT lead_id, COUNT(*) AS count
+        FROM notes
+        GROUP BY lead_id
+      ) AS note_counts ON note_counts.lead_id = leads.id
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY leads.created_at DESC
+    `;
+
+    // Optional pagination while preserving array response compatibility.
+    const limit = Number(req.query.limit);
+    const offset = Number(req.query.offset);
+    if (Number.isInteger(limit) && limit > 0) {
+      sql += ' LIMIT ?';
+      params.push(Math.min(limit, 500));
+      if (Number.isInteger(offset) && offset >= 0) {
+        sql += ' OFFSET ?';
+        params.push(offset);
+      }
+    }
+
+    res.json(db.prepare(sql).all(...params));
   });
 
   app.get('/api/leads/:id', requireUser, (req, res) => {
